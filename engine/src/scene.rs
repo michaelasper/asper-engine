@@ -271,6 +271,7 @@ pub struct SceneNodeView {
     pub meta: SceneNodeMeta,
     pub local: Transform,
     pub world: Mat4,
+    pub collider: Option<Collider>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -286,11 +287,18 @@ pub struct SceneTransformBuffer {
     pub entries: Vec<SceneTransformEntry>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Collider {
+    Sphere { radius: f32 },
+    Aabb { half_extents: Vec3 },
+}
+
 /// Higher-level scene wrapper that tracks node metadata alongside the graph.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Scene {
     graph: SceneGraph,
     nodes: Vec<SceneNodeMeta>,
+    colliders: Vec<Option<Collider>>,
 }
 
 impl Scene {
@@ -298,6 +306,7 @@ impl Scene {
         Self {
             graph: SceneGraph::new(),
             nodes: Vec::new(),
+            colliders: Vec::new(),
         }
     }
 
@@ -323,6 +332,7 @@ impl Scene {
             kind,
             flags,
         });
+        self.colliders.push(None);
         id
     }
 
@@ -382,6 +392,29 @@ impl Scene {
         }
     }
 
+    pub fn set_collider(
+        &mut self,
+        node: NodeId,
+        collider: Option<Collider>,
+    ) -> Result<(), SceneError> {
+        let idx = node.index();
+        if idx < self.colliders.len() {
+            self.colliders[idx] = collider;
+            Ok(())
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
+    pub fn collider(&self, node: NodeId) -> Result<Option<&Collider>, SceneError> {
+        let idx = node.index();
+        if idx < self.colliders.len() {
+            Ok(self.colliders[idx].as_ref())
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
     pub fn world_snapshot(&mut self) -> Result<Vec<SceneNodeView>, SceneError> {
         let mut result = Vec::with_capacity(self.graph.len());
         for idx in 0..self.graph.len() {
@@ -390,6 +423,7 @@ impl Scene {
             let local = self.graph.local_transform(id)?;
             let world = self.graph.world_transform(id)?;
             let parent = self.graph.parent(id)?;
+            let collider = self.collider(id)?.cloned();
 
             result.push(SceneNodeView {
                 id,
@@ -397,6 +431,7 @@ impl Scene {
                 meta,
                 local,
                 world,
+                collider,
             });
         }
         Ok(result)

@@ -8,3 +8,4 @@
 - Add scene node flags plus filtered transform buffers for renderers/consumers.
 - Implement simple projectile physics (spawn, gravity, lifetime, ground removal) with telemetry.
 - Add projectile collision/hit events against ground, player, and static nodes.
+- Add damage payloads, hit callbacks, and explicit static colliders (Sphere/AABB) for projectile collision.

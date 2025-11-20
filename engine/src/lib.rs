@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use scene::{
-    NodeId, Scene, SceneError, SceneGraph, SceneNodeFlags, SceneNodeKind, SceneNodeView,
+    Collider, NodeId, Scene, SceneError, SceneGraph, SceneNodeFlags, SceneNodeKind, SceneNodeView,
     SceneTransformBuffer, SceneTransformEntry, Transform,
 };
 
@@ -22,6 +22,7 @@ pub struct Config {
     pub camera: CameraConfig,
     pub projectile: ProjectileConfig,
     pub collision: CollisionConfig,
+    pub damage: DamageConfig,
 }
 
 impl Default for Config {
@@ -32,6 +33,7 @@ impl Default for Config {
             camera: CameraConfig::default(),
             projectile: ProjectileConfig::default(),
             collision: CollisionConfig::default(),
+            damage: DamageConfig::default(),
         }
     }
 }
@@ -90,6 +92,7 @@ pub struct ProjectileConfig {
     pub max_lifetime: Seconds,
     pub gravity_scale: Scalar,
     pub radius: Scalar,
+    pub damage: Scalar,
 }
 
 impl Default for ProjectileConfig {
@@ -99,6 +102,7 @@ impl Default for ProjectileConfig {
             max_lifetime: 6.0,
             gravity_scale: 1.0,
             radius: 0.1,
+            damage: 25.0,
         }
     }
 }
@@ -114,6 +118,19 @@ impl Default for CollisionConfig {
         Self {
             player_radius: 0.5,
             static_hit_radius: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DamageConfig {
+    pub default_damage: Scalar,
+}
+
+impl Default for DamageConfig {
+    fn default() -> Self {
+        Self {
+            default_damage: 10.0,
         }
     }
 }
@@ -190,6 +207,7 @@ pub struct WorldState {
     pub static_nodes: Vec<NodeId>,
     pub projectiles: Vec<Projectile>,
     pub next_projectile_id: ProjectileId,
+    pub pending_damage: Vec<DamageEvent>,
 }
 
 impl Default for WorldState {
@@ -211,6 +229,14 @@ impl Default for WorldState {
             SceneNodeKind::Static,
             SceneNodeFlags::VISIBLE.union(SceneNodeFlags::STATIC_GEOMETRY),
         );
+        scene
+            .set_collider(
+                ground,
+                Some(Collider::Aabb {
+                    half_extents: Vec3::new(100.0, 0.1, 100.0),
+                }),
+            )
+            .unwrap();
         scene.set_parent(ground, Some(world_root)).unwrap();
 
         let camera_node = scene.spawn_with_flags(
@@ -231,6 +257,7 @@ impl Default for WorldState {
             static_nodes: vec![ground],
             projectiles: Vec::new(),
             next_projectile_id: 1,
+            pending_damage: Vec::new(),
         }
     }
 }
@@ -302,6 +329,7 @@ pub struct FrameOutcome {
     pub camera_world_transform: Mat4,
     pub projectiles: Vec<ProjectileTelemetry>,
     pub hits: Vec<ProjectileHit>,
+    pub damage_events: Vec<DamageEvent>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -334,6 +362,20 @@ pub struct ProjectileHit {
     pub position: Vec3,
     pub kind: ProjectileHitKind,
     pub tick: Tick,
+    pub damage: Scalar,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DamageEvent {
+    pub target: DamageTarget,
+    pub amount: Scalar,
+    pub tick: Tick,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum DamageTarget {
+    Player(PlayerId),
+    Static(NodeId),
 }
 
 pub struct Game {
@@ -341,6 +383,8 @@ pub struct Game {
     state: WorldState,
     tick: Tick,
     hits: Vec<ProjectileHit>,
+    damage_events: Vec<DamageEvent>,
+    hit_callback: Option<Box<dyn Fn(&ProjectileHit, &DamageEvent) + Send + Sync>>,
 }
 
 impl Default for Game {
@@ -360,6 +404,8 @@ impl Game {
             },
             tick: 0,
             hits: Vec::new(),
+            damage_events: Vec::new(),
+            hit_callback: None,
         }
     }
 
@@ -408,6 +454,13 @@ impl Game {
         any_flags: SceneNodeFlags,
     ) -> Result<SceneTransformBuffer, SceneError> {
         self.state.scene.transform_buffer(any_flags)
+    }
+
+    pub fn set_hit_callback<F>(&mut self, callback: F)
+    where
+        F: Fn(&ProjectileHit, &DamageEvent) + Send + Sync + 'static,
+    {
+        self.hit_callback = Some(Box::new(callback));
     }
 
     pub fn spawn_projectile(&mut self, origin: Vec3, direction: Vec3) -> ProjectileId {
@@ -543,6 +596,7 @@ impl Game {
         self.tick += 1;
         let tick = self.tick;
         let hits = std::mem::take(&mut self.hits);
+        let damage_events = std::mem::take(&mut self.damage_events);
 
         FrameOutcome {
             tick,
@@ -558,6 +612,7 @@ impl Game {
             camera_world_transform,
             projectiles: projectile_outcomes,
             hits,
+            damage_events,
         }
     }
 
@@ -649,6 +704,7 @@ impl Game {
             .collect();
         let player_state = self.state.player.clone();
         let mut hits_local: Vec<ProjectileHit> = Vec::new();
+        let mut damage_local: Vec<DamageEvent> = Vec::new();
         for projectile in &mut self.state.projectiles {
             if !projectile.active {
                 continue;
@@ -666,6 +722,7 @@ impl Game {
                     position: projectile.position,
                     kind: ProjectileHitKind::Ground,
                     tick: self.tick,
+                    damage: 0.0,
                 });
             }
             if projectile.lifetime <= 0.0 {
@@ -683,6 +740,12 @@ impl Game {
                         position: projectile.position,
                         kind: ProjectileHitKind::Player(player_state.id),
                         tick: self.tick,
+                        damage: self.config.projectile.damage,
+                    });
+                    damage_local.push(DamageEvent {
+                        target: DamageTarget::Player(player_state.id),
+                        amount: self.config.projectile.damage,
+                        tick: self.tick,
                     });
                 }
             }
@@ -699,6 +762,12 @@ impl Game {
                             projectile_id: projectile.id,
                             position: projectile.position,
                             kind: ProjectileHitKind::Static(*node),
+                            tick: self.tick,
+                            damage: self.config.projectile.damage,
+                        });
+                        damage_local.push(DamageEvent {
+                            target: DamageTarget::Static(*node),
+                            amount: self.config.projectile.damage,
                             tick: self.tick,
                         });
                         break;
@@ -718,7 +787,18 @@ impl Game {
             });
         }
 
-        self.hits.extend(hits_local);
+        let damage_events_count = self.damage_events.len();
+        let hits_added_start = self.hits.len();
+        self.hits.extend(hits_local.iter().cloned());
+        self.damage_events.extend(damage_local.iter().cloned());
+        if let Some(callback) = &self.hit_callback {
+            let hits_slice = &self.hits[hits_added_start..];
+            let dmg_slice =
+                &self.damage_events[self.damage_events.len().saturating_sub(damage_events_count)..];
+            for (hit, dmg) in hits_slice.iter().zip(dmg_slice.iter()) {
+                callback(hit, dmg);
+            }
+        }
         telemetry
     }
 
@@ -938,7 +1018,6 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
     h = mix_stance(h, player.stance);
     h = mix_f32(h, player.coyote_timer);
     h = mix_f32(h, player.jump_buffer_timer);
-
     let scene = &state.scene;
     let scene_len = scene.graph().len();
     h = mix(h, scene_len as u64);
@@ -971,6 +1050,15 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
         h = mix_vec3(h, proj.velocity);
         h = mix_f32(h, proj.lifetime);
         h = mix_bool(h, proj.active);
+    }
+    h = mix(h, state.pending_damage.len() as u64);
+    for dmg in &state.pending_damage {
+        h = mix(h, dmg.tick);
+        h = mix_f32(h, dmg.amount);
+        match dmg.target {
+            DamageTarget::Player(id) => h = mix(h, id as u64),
+            DamageTarget::Static(node) => h = mix(h, node.index() as u64 + 0xBEEF),
+        }
     }
 
     h
@@ -1137,6 +1225,9 @@ mod tests {
             "block",
             Transform::from_translation(Vec3::new(0.0, 1.0, 2.0)),
         );
+        game.scene_mut()
+            .set_collider(static_node, Some(Collider::Sphere { radius: 0.5 }))
+            .unwrap();
 
         let id = game.spawn_projectile(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
         let mut hit_static = false;
