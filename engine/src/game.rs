@@ -1,5 +1,7 @@
+use crate::collect_static_colliders;
 use crate::config::*;
 use crate::projectile::*;
+use crate::renderer::{RenderItem, RenderSnapshot};
 use crate::scene::{
     Collider, Material, NodeId, Scene, SceneError, SceneNodeFlags, SceneNodeKind, SceneNodeView,
     SceneTransformBuffer, Transform,
@@ -360,6 +362,7 @@ impl Game {
         let dt = self.config.fixed_dt;
         let movement = self.config.movement.clone();
         let gravity = self.state.gravity;
+        let static_colliders = collect_static_colliders(&mut self.state);
         {
             let player = &mut self.state.player;
 
@@ -405,6 +408,12 @@ impl Game {
                 self.config.collision.player_half_height,
             );
             Self::resolve_stance(player, &movement, target_speed);
+            Self::resolve_static_collisions(
+                player,
+                self.config.collision.player_radius,
+                self.config.collision.player_half_height,
+                &static_colliders,
+            );
         }
 
         let (
@@ -468,6 +477,36 @@ impl Game {
             logs,
             profiler,
         }
+    }
+
+    pub fn render_snapshot(&mut self, aspect: f32) -> RenderSnapshot {
+        let camera = self.camera_matrices(aspect);
+        let buffer = self
+            .transform_buffer(SceneNodeFlags::VISIBLE)
+            .unwrap_or_else(|_| SceneTransformBuffer {
+                entries: Vec::new(),
+            });
+
+        let items = buffer
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let mat = entry.material.or_else(|| match entry.kind {
+                    SceneNodeKind::Static | SceneNodeKind::Mesh | SceneNodeKind::Player => {
+                        Some(self.default_material.clone())
+                    }
+                    _ => None,
+                })?;
+                Some(RenderItem {
+                    node: entry.id,
+                    kind: entry.kind,
+                    world: entry.world,
+                    material: mat,
+                })
+            })
+            .collect();
+
+        RenderSnapshot { camera, items }
     }
 
     pub fn forward_vector(&self) -> Vec3 {
@@ -818,6 +857,52 @@ impl Game {
                 let clamped = dir * max_speed;
                 player.velocity.x = clamped.x;
                 player.velocity.z = clamped.z;
+            }
+        }
+    }
+
+    fn resolve_static_collisions(
+        player: &mut PlayerState,
+        radius: Scalar,
+        half_height: Scalar,
+        colliders: &[(Collider, Vec3)],
+    ) {
+        let sample_point = Vec3::new(
+            player.position.x,
+            player.position.y + half_height,
+            player.position.z,
+        );
+        for (collider, pos) in colliders {
+            match *collider {
+                Collider::Sphere { radius: r } => {
+                    let delta = sample_point - *pos;
+                    let mut horizontal = Vec3::new(delta.x, 0.0, delta.z);
+                    let min_dist = radius + r;
+                    let dist_sq = horizontal.length_squared();
+                    if dist_sq < min_dist * min_dist && dist_sq > 1e-6 {
+                        let dist = dist_sq.sqrt();
+                        horizontal = horizontal / dist * (min_dist - dist);
+                        player.position.x += horizontal.x;
+                        player.position.z += horizontal.z;
+                    }
+                }
+                Collider::Aabb { half_extents } => {
+                    let min = *pos - half_extents;
+                    let max = *pos + half_extents;
+                    let clamped = Vec3::new(
+                        sample_point.x.clamp(min.x, max.x),
+                        sample_point.y.clamp(min.y, max.y),
+                        sample_point.z.clamp(min.z, max.z),
+                    );
+                    let delta = sample_point - clamped;
+                    let dist_sq = delta.x * delta.x + delta.z * delta.z;
+                    if dist_sq < radius * radius && dist_sq > 1e-8 {
+                        let dist = dist_sq.sqrt();
+                        let correction = Vec3::new(delta.x, 0.0, delta.z) / dist * (radius - dist);
+                        player.position.x += correction.x;
+                        player.position.z += correction.z;
+                    }
+                }
             }
         }
     }
