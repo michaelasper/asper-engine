@@ -14,4 +14,11 @@ pub struct RenderItem {
 pub struct RenderSnapshot {
     pub camera: CameraMatrices,
     pub items: Vec<RenderItem>,
+    pub skybox: Option<Skybox>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Skybox {
+    pub tint: [f32; 3],
+    pub intensity: f32,
 }

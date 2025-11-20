@@ -1,7 +1,7 @@
 use crate::collect_static_colliders;
 use crate::config::*;
 use crate::projectile::*;
-use crate::renderer::{RenderItem, RenderSnapshot};
+use crate::renderer::{RenderItem, RenderSnapshot, Skybox};
 use crate::scene::{
     Collider, Material, NodeId, Scene, SceneError, SceneNodeFlags, SceneNodeKind, SceneNodeView,
     SceneTransformBuffer, Transform,
@@ -506,7 +506,14 @@ impl Game {
             })
             .collect();
 
-        RenderSnapshot { camera, items }
+        RenderSnapshot {
+            camera,
+            items,
+            skybox: Some(Skybox {
+                tint: [0.5, 0.7, 1.0],
+                intensity: 1.0,
+            }),
+        }
     }
 
     pub fn forward_vector(&self) -> Vec3 {
