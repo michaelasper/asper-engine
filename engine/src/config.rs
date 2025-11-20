@@ -40,13 +40,13 @@ pub struct MovementConfig {
 impl Default for MovementConfig {
     fn default() -> Self {
         Self {
-            max_speed: 7.5,
-            acceleration: 80.0,
-            air_acceleration: 20.0,
-            friction: 14.0,
-            gravity: 30.0,
-            jump_speed: 10.5,
-            crouch_speed: 4.0,
+            max_speed: 12.0,
+            acceleration: 150.0,
+            air_acceleration: 55.0,
+            friction: 8.0,
+            gravity: 32.0,
+            jump_speed: 11.5,
+            crouch_speed: 6.0,
             coyote_time: 0.08,
             jump_buffer: 0.08,
         }
@@ -64,10 +64,10 @@ pub struct CameraConfig {
 impl Default for CameraConfig {
     fn default() -> Self {
         Self {
-            fov_y_radians: 80.0f32.to_radians(),
+            fov_y_radians: 90.0f32.to_radians(),
             near: 0.05,
             far: 1_000.0,
-            height_offset: 0.8,
+            height_offset: 1.6,
         }
     }
 }
@@ -97,6 +97,7 @@ impl Default for ProjectileConfig {
 pub struct CollisionConfig {
     pub player_radius: Scalar,
     pub static_hit_radius: Scalar,
+    pub player_half_height: Scalar,
 }
 
 impl Default for CollisionConfig {
@@ -104,6 +105,7 @@ impl Default for CollisionConfig {
         Self {
             player_radius: 0.5,
             static_hit_radius: 0.5,
+            player_half_height: 0.9,
         }
     }
 }

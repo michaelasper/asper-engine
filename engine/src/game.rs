@@ -179,11 +179,16 @@ impl Default for Game {
 impl Game {
     pub fn new(config: Config) -> Self {
         let gravity = Vec3::new(0.0, -config.movement.gravity, 0.0);
+        let stand_height = config.collision.player_radius + config.collision.player_half_height;
         Self {
             config,
-            state: WorldState {
-                gravity,
-                ..WorldState::default()
+            state: {
+                let mut state = WorldState {
+                    gravity,
+                    ..WorldState::default()
+                };
+                state.player.position.y = stand_height;
+                state
             },
             tick: 0,
             hits: Vec::new(),
@@ -199,6 +204,10 @@ impl Game {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn set_fov_y_radians(&mut self, fov: Scalar) {
+        self.config.camera.fov_y_radians = fov;
     }
 
     pub fn state(&self) -> &WorldState {
@@ -389,7 +398,12 @@ impl Game {
             player.velocity += gravity * dt;
             player.position += player.velocity * dt;
 
-            Self::handle_ground_contact(player, movement.coyote_time);
+            Self::handle_ground_contact(
+                player,
+                movement.coyote_time,
+                self.config.collision.player_radius,
+                self.config.collision.player_half_height,
+            );
             Self::resolve_stance(player, &movement, target_speed);
         }
 
@@ -766,9 +780,16 @@ impl Game {
         }
     }
 
-    fn handle_ground_contact(player: &mut PlayerState, coyote_time: Seconds) {
-        if player.position.y <= 0.0 {
-            player.position.y = 0.0;
+    fn handle_ground_contact(
+        player: &mut PlayerState,
+        coyote_time: Seconds,
+        radius: Scalar,
+        half_height: Scalar,
+    ) {
+        let ground_level = 0.0;
+        let bottom = player.position.y - half_height - radius;
+        if bottom <= ground_level {
+            player.position.y = ground_level + half_height + radius;
             if player.velocity.y < 0.0 {
                 player.velocity.y = 0.0;
             }
@@ -807,7 +828,7 @@ impl Game {
             Stance::Crouching => movement.crouch_speed,
         };
         if sprint && stance == Stance::Standing {
-            base * 1.2
+            base * 1.35
         } else {
             base
         }
@@ -1052,6 +1073,7 @@ mod tests {
     #[test]
     fn projectile_advances_and_expires() {
         let mut game = Game::default();
+        game.state.player.position = Vec3::new(100.0, 100.0, 100.0);
         let id = game.spawn_projectile(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
         let mut last_pos = Vec3::ZERO;
         for _ in 0..5 {
@@ -1094,8 +1116,8 @@ mod tests {
     #[test]
     fn projectile_hits_player_and_records_hit() {
         let mut game = Game::default();
-        game.state.player.position = Vec3::new(0.0, 0.0, 0.0);
-        let id = game.spawn_projectile(Vec3::new(0.0, 0.2, -0.3), Vec3::new(0.0, -0.05, 1.0));
+        game.state.player.position = Vec3::new(0.0, 1.4, 0.0);
+        let id = game.spawn_projectile(Vec3::new(0.0, 1.4, -1.0), Vec3::new(0.0, 0.0, 10.0));
         let mut hit_player = false;
         for _ in 0..30 {
             let frame = game.step(&InputFrame::default());
@@ -1113,6 +1135,7 @@ mod tests {
     #[test]
     fn projectile_hits_static_node() {
         let mut game = Game::default();
+        game.state.player.position = Vec3::new(100.0, 100.0, 100.0);
         let static_node = game.add_static_node(
             "block",
             Transform::from_translation(Vec3::new(0.0, 1.0, 2.0)),
@@ -1198,7 +1221,7 @@ mod tests {
     fn damage_applies_to_player_without_callback() {
         let mut game = Game::default();
         let start_health = game.state.player.health;
-        let id = game.spawn_projectile(Vec3::new(0.0, 0.2, -0.5), Vec3::new(0.0, 0.0, 10.0));
+        let id = game.spawn_projectile(Vec3::new(0.0, 1.4, -0.5), Vec3::new(0.0, 0.0, 10.0));
         for _ in 0..10 {
             let frame = game.step(&InputFrame::default());
             if frame
