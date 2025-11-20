@@ -7,3 +7,4 @@
 - Seed default world/camera/static nodes and expose helpers to spawn static geometry.
 - Add scene node flags plus filtered transform buffers for renderers/consumers.
 - Implement simple projectile physics (spawn, gravity, lifetime, ground removal) with telemetry.
+- Add projectile collision/hit events against ground, player, and static nodes.

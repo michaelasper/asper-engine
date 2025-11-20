@@ -402,7 +402,10 @@ impl Scene {
         Ok(result)
     }
 
-    pub fn transform_buffer(&mut self, any_flags: SceneNodeFlags) -> Result<SceneTransformBuffer, SceneError> {
+    pub fn transform_buffer(
+        &mut self,
+        any_flags: SceneNodeFlags,
+    ) -> Result<SceneTransformBuffer, SceneError> {
         let mut entries = Vec::new();
         for idx in 0..self.graph.len() {
             let id = NodeId::new(idx as u32);
