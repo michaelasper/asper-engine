@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use scene::{
-    Collider, NodeId, Scene, SceneError, SceneGraph, SceneNodeFlags, SceneNodeKind, SceneNodeView,
-    SceneTransformBuffer, SceneTransformEntry, Transform,
+    Collider, Material, NodeId, Scene, SceneError, SceneGraph, SceneNodeFlags, SceneNodeKind,
+    SceneNodeView, SceneTransformBuffer, SceneTransformEntry, Transform,
 };
 
 pub mod scene;
@@ -212,6 +212,7 @@ pub struct WorldState {
     pub projectiles: Vec<Projectile>,
     pub next_projectile_id: ProjectileId,
     pub pending_damage: Vec<DamageEvent>,
+    pub meshes: Vec<MeshInstance>,
 }
 
 impl Default for WorldState {
@@ -262,6 +263,7 @@ impl Default for WorldState {
             projectiles: Vec::new(),
             next_projectile_id: 1,
             pending_damage: Vec::new(),
+            meshes: Vec::new(),
         }
     }
 }
@@ -334,6 +336,8 @@ pub struct FrameOutcome {
     pub projectiles: Vec<ProjectileTelemetry>,
     pub hits: Vec<ProjectileHit>,
     pub damage_events: Vec<DamageEvent>,
+    pub renderables: SceneTransformBuffer,
+    pub health: Scalar,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -382,6 +386,12 @@ pub enum DamageTarget {
     Static(NodeId),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MeshInstance {
+    pub node: NodeId,
+    pub material: Material,
+}
+
 pub struct Game {
     config: Config,
     state: WorldState,
@@ -389,6 +399,7 @@ pub struct Game {
     hits: Vec<ProjectileHit>,
     damage_events: Vec<DamageEvent>,
     hit_callback: Option<Box<dyn Fn(&ProjectileHit, &DamageEvent) + Send + Sync>>,
+    default_material: Material,
 }
 
 impl Default for Game {
@@ -410,6 +421,9 @@ impl Game {
             hits: Vec::new(),
             damage_events: Vec::new(),
             hit_callback: None,
+            default_material: Material::Unlit {
+                color: Vec3::splat(0.8),
+            },
         }
     }
 
@@ -494,6 +508,34 @@ impl Game {
             .set_parent(id, Some(self.state.world_root))
             .expect("world root always valid");
         self.state.static_nodes.push(id);
+        id
+    }
+
+    pub fn add_mesh(
+        &mut self,
+        name: impl Into<String>,
+        transform: Transform,
+        material: Option<Material>,
+    ) -> NodeId {
+        let id = self.state.scene.spawn_with_flags(
+            transform,
+            name,
+            SceneNodeKind::Mesh,
+            SceneNodeFlags::VISIBLE.union(SceneNodeFlags::STATIC_GEOMETRY),
+        );
+        self.state
+            .scene
+            .set_parent(id, Some(self.state.world_root))
+            .expect("world root always valid");
+        let mat = material.unwrap_or_else(|| self.default_material.clone());
+        self.state.meshes.push(MeshInstance {
+            node: id,
+            material: mat.clone(),
+        });
+        self.state
+            .scene
+            .set_material(id, Some(mat))
+            .expect("mesh node should exist");
         id
     }
 
@@ -597,6 +639,11 @@ impl Game {
         let projectile_outcomes = self.step_projectiles(dt, gravity);
         let player_world_transform = self.sync_player_node();
         let camera_world_transform = self.sync_camera_node();
+        let renderables = self
+            .transform_buffer(SceneNodeFlags::VISIBLE)
+            .unwrap_or_else(|_| SceneTransformBuffer {
+                entries: Vec::new(),
+            });
         self.tick += 1;
         let tick = self.tick;
         let hits = std::mem::take(&mut self.hits);
@@ -617,6 +664,8 @@ impl Game {
             projectiles: projectile_outcomes,
             hits,
             damage_events,
+            renderables,
+            health: self.state.player.health,
         }
     }
 
@@ -1141,6 +1190,7 @@ fn mix_scene_kind(seed: u64, kind: SceneNodeKind) -> u64 {
         SceneNodeKind::Player => 17,
         SceneNodeKind::Static => 23,
         SceneNodeKind::Camera => 31,
+        SceneNodeKind::Mesh => 37,
     };
     mix(seed, tag)
 }
@@ -1202,6 +1252,22 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
         h = mix_vec3(h, proj.velocity);
         h = mix_f32(h, proj.lifetime);
         h = mix_bool(h, proj.active);
+    }
+    h = mix(h, state.meshes.len() as u64);
+    for mesh in &state.meshes {
+        h = mix(h, mesh.node.index() as u64);
+        h = match &mesh.material {
+            Material::Unlit { color } => mix_vec3(h, *color),
+            Material::Pbr {
+                base_color,
+                metallic,
+                roughness,
+            } => {
+                let h = mix_vec3(h, *base_color);
+                let h = mix_f32(h, *metallic);
+                mix_f32(h, *roughness)
+            }
+        };
     }
     h = mix(h, state.pending_damage.len() as u64);
     for dmg in &state.pending_damage {

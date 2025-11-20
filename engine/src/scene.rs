@@ -255,6 +255,7 @@ pub enum SceneNodeKind {
     Player,
     Static,
     Camera,
+    Mesh,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -272,6 +273,7 @@ pub struct SceneNodeView {
     pub local: Transform,
     pub world: Mat4,
     pub collider: Option<Collider>,
+    pub material: Option<Material>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -280,6 +282,7 @@ pub struct SceneTransformEntry {
     pub world: Mat4,
     pub kind: SceneNodeKind,
     pub flags: SceneNodeFlags,
+    pub material: Option<Material>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -293,12 +296,25 @@ pub enum Collider {
     Aabb { half_extents: Vec3 },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Material {
+    Unlit {
+        color: Vec3,
+    },
+    Pbr {
+        base_color: Vec3,
+        metallic: f32,
+        roughness: f32,
+    },
+}
+
 /// Higher-level scene wrapper that tracks node metadata alongside the graph.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Scene {
     graph: SceneGraph,
     nodes: Vec<SceneNodeMeta>,
     colliders: Vec<Option<Collider>>,
+    materials: Vec<Option<Material>>,
 }
 
 impl Scene {
@@ -307,6 +323,7 @@ impl Scene {
             graph: SceneGraph::new(),
             nodes: Vec::new(),
             colliders: Vec::new(),
+            materials: Vec::new(),
         }
     }
 
@@ -333,6 +350,7 @@ impl Scene {
             flags,
         });
         self.colliders.push(None);
+        self.materials.push(None);
         id
     }
 
@@ -415,6 +433,29 @@ impl Scene {
         }
     }
 
+    pub fn set_material(
+        &mut self,
+        node: NodeId,
+        material: Option<Material>,
+    ) -> Result<(), SceneError> {
+        let idx = node.index();
+        if idx < self.materials.len() {
+            self.materials[idx] = material;
+            Ok(())
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
+    pub fn material(&self, node: NodeId) -> Result<Option<&Material>, SceneError> {
+        let idx = node.index();
+        if idx < self.materials.len() {
+            Ok(self.materials[idx].as_ref())
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
     pub fn world_snapshot(&mut self) -> Result<Vec<SceneNodeView>, SceneError> {
         let mut result = Vec::with_capacity(self.graph.len());
         for idx in 0..self.graph.len() {
@@ -424,6 +465,7 @@ impl Scene {
             let world = self.graph.world_transform(id)?;
             let parent = self.graph.parent(id)?;
             let collider = self.collider(id)?.cloned();
+            let material = self.material(id)?.cloned();
 
             result.push(SceneNodeView {
                 id,
@@ -432,6 +474,7 @@ impl Scene {
                 local,
                 world,
                 collider,
+                material,
             });
         }
         Ok(result)
@@ -449,11 +492,13 @@ impl Scene {
                 continue;
             }
             let world = self.graph.world_transform(id)?;
+            let material = self.material(id)?.cloned();
             entries.push(SceneTransformEntry {
                 id,
                 world,
                 kind: meta.kind,
                 flags: meta.flags,
+                material,
             });
         }
         Ok(SceneTransformBuffer { entries })
