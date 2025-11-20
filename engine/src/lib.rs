@@ -12,12 +12,14 @@ pub mod scene;
 pub type Scalar = f32;
 pub type Seconds = f32;
 pub type Tick = u64;
+pub type ProjectileId = u32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub fixed_dt: Seconds,
     pub movement: MovementConfig,
     pub camera: CameraConfig,
+    pub projectile: ProjectileConfig,
 }
 
 impl Default for Config {
@@ -26,6 +28,7 @@ impl Default for Config {
             fixed_dt: 1.0 / 120.0,
             movement: MovementConfig::default(),
             camera: CameraConfig::default(),
+            projectile: ProjectileConfig::default(),
         }
     }
 }
@@ -78,6 +81,23 @@ impl Default for CameraConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProjectileConfig {
+    pub speed: Scalar,
+    pub max_lifetime: Seconds,
+    pub gravity_scale: Scalar,
+}
+
+impl Default for ProjectileConfig {
+    fn default() -> Self {
+        Self {
+            speed: 40.0,
+            max_lifetime: 6.0,
+            gravity_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Stance {
     Standing,
@@ -94,6 +114,27 @@ pub struct PlayerState {
     pub stance: Stance,
     pub coyote_timer: Seconds,
     pub jump_buffer_timer: Seconds,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Projectile {
+    pub id: ProjectileId,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub lifetime: Seconds,
+    pub active: bool,
+}
+
+impl Projectile {
+    pub fn new(id: ProjectileId, position: Vec3, velocity: Vec3, config: &ProjectileConfig) -> Self {
+        Self {
+            id,
+            position,
+            velocity,
+            lifetime: config.max_lifetime,
+            active: true,
+        }
+    }
 }
 
 impl Default for PlayerState {
@@ -120,6 +161,8 @@ pub struct WorldState {
     pub player_node: NodeId,
     pub camera_node: NodeId,
     pub static_nodes: Vec<NodeId>,
+    pub projectiles: Vec<Projectile>,
+    pub next_projectile_id: ProjectileId,
 }
 
 impl Default for WorldState {
@@ -160,6 +203,8 @@ impl Default for WorldState {
             player_node,
             camera_node,
             static_nodes: vec![ground],
+            projectiles: Vec::new(),
+            next_projectile_id: 1,
         }
     }
 }
@@ -229,6 +274,7 @@ pub struct FrameOutcome {
     pub jump_buffer_timer: Seconds,
     pub player_world_transform: Mat4,
     pub camera_world_transform: Mat4,
+    pub projectiles: Vec<ProjectileTelemetry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -238,6 +284,14 @@ pub struct CameraMatrices {
     pub view: Mat4,
     pub projection: Mat4,
     pub view_projection: Mat4,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProjectileTelemetry {
+    pub id: ProjectileId,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub active: bool,
 }
 
 pub struct Game {
@@ -310,6 +364,21 @@ impl Game {
         any_flags: SceneNodeFlags,
     ) -> Result<SceneTransformBuffer, SceneError> {
         self.state.scene.transform_buffer(any_flags)
+    }
+
+    pub fn spawn_projectile(&mut self, origin: Vec3, direction: Vec3) -> ProjectileId {
+        let dir = if direction.length_squared() > 1e-6 {
+            direction.normalize()
+        } else {
+            Vec3::Z
+        };
+        let speed = self.config.projectile.speed;
+        let velocity = dir * speed;
+        let id = self.state.next_projectile_id;
+        self.state.next_projectile_id = self.state.next_projectile_id.wrapping_add(1);
+        let projectile = Projectile::new(id, origin, velocity, &self.config.projectile);
+        self.state.projectiles.push(projectile);
+        id
     }
 
     pub fn add_static_node(&mut self, name: impl Into<String>, transform: Transform) -> NodeId {
@@ -426,6 +495,7 @@ impl Game {
             )
         };
 
+        let projectile_outcomes = self.step_projectiles(dt, gravity);
         let player_world_transform = self.sync_player_node();
         let camera_world_transform = self.sync_camera_node();
         self.tick += 1;
@@ -443,6 +513,7 @@ impl Game {
             jump_buffer_timer,
             player_world_transform,
             camera_world_transform,
+            projectiles: projectile_outcomes,
         }
     }
 
@@ -510,6 +581,46 @@ impl Game {
             rotation,
             scale: Vec3::ONE,
         }
+    }
+
+    fn step_projectiles(
+        &mut self,
+        dt: Seconds,
+        gravity: Vec3,
+    ) -> Vec<ProjectileTelemetry> {
+        let mut telemetry = Vec::with_capacity(self.state.projectiles.len());
+        for projectile in &mut self.state.projectiles {
+            if !projectile.active {
+                continue;
+            }
+            let applied_gravity = gravity * self.config.projectile.gravity_scale;
+            projectile.velocity += applied_gravity * dt;
+            projectile.position += projectile.velocity * dt;
+            projectile.lifetime -= dt;
+
+            if projectile.position.y <= 0.0 {
+                projectile.position.y = 0.0;
+                projectile.active = false;
+            }
+            if projectile.lifetime <= 0.0 {
+                projectile.active = false;
+            }
+        }
+
+        self.state
+            .projectiles
+            .retain(|p| p.active);
+
+        for p in &self.state.projectiles {
+            telemetry.push(ProjectileTelemetry {
+                id: p.id,
+                position: p.position,
+                velocity: p.velocity,
+                active: p.active,
+            });
+        }
+
+        telemetry
     }
 
     fn apply_look(player: &mut PlayerState, look_delta: Vec2) {
@@ -706,6 +817,10 @@ fn mix_scene_kind(seed: u64, kind: SceneNodeKind) -> u64 {
     mix(seed, tag)
 }
 
+fn mix_flags(seed: u64, flags: SceneNodeFlags) -> u64 {
+    mix(seed, flags.bits() as u64)
+}
+
 fn mix_str(seed: u64, value: &str) -> u64 {
     value.bytes().fold(seed, |acc, byte| {
         mix(acc, byte as u64 ^ 0xA076_1D64_89C1_647D)
@@ -742,11 +857,20 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
         if let Ok(meta) = scene.node_meta(node_id) {
             h = mix_str(h, &meta.name);
             h = mix_scene_kind(h, meta.kind.clone());
-            h = mix(h, meta.flags.bits() as u64);
+            h = mix_flags(h, meta.flags);
         }
     }
     for node in &state.static_nodes {
         h = mix(h, node.index() as u64);
+    }
+
+    h = mix(h, state.projectiles.len() as u64);
+    for proj in &state.projectiles {
+        h = mix(h, proj.id as u64);
+        h = mix_vec3(h, proj.position);
+        h = mix_vec3(h, proj.velocity);
+        h = mix_f32(h, proj.lifetime);
+        h = mix_bool(h, proj.active);
     }
 
     h
@@ -841,6 +965,46 @@ mod tests {
         assert_eq!(game.state, branched.state);
         assert_eq!(game.tick(), branched.tick());
         assert_eq!(game.checksum(), branched.checksum());
+    }
+
+    #[test]
+    fn projectile_advances_and_expires() {
+        let mut game = Game::default();
+        let id = game.spawn_projectile(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+        let mut last_pos = Vec3::ZERO;
+        for _ in 0..5 {
+            let frame = game.step(&InputFrame::default());
+            let proj = frame
+                .projectiles
+                .iter()
+                .find(|p| p.id == id)
+                .expect("projectile present");
+            assert!(proj.position != last_pos);
+            last_pos = proj.position;
+        }
+
+        // Advance far enough to expire by lifetime.
+        for _ in 0..1000 {
+            game.step(&InputFrame::default());
+        }
+        let frame = game.step(&InputFrame::default());
+        assert!(frame.projectiles.is_empty());
+    }
+
+    #[test]
+    fn projectile_hits_ground_and_is_removed() {
+        let mut game = Game::default();
+        // Shoot slightly downward so it hits the ground quickly.
+        let id = game.spawn_projectile(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -1.0, 0.1));
+        let mut hit_ground = false;
+        for _ in 0..120 {
+            let frame = game.step(&InputFrame::default());
+            if !frame.projectiles.iter().any(|p| p.id == id) {
+                hit_ground = true;
+                break;
+            }
+        }
+        assert!(hit_ground, "projectile should be removed after ground hit");
     }
 
     #[test]
