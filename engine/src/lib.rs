@@ -2,7 +2,10 @@ use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub use scene::{NodeId, Scene, SceneError, SceneGraph, SceneNodeKind, SceneNodeView, Transform};
+pub use scene::{
+    NodeId, Scene, SceneError, SceneGraph, SceneNodeFlags, SceneNodeKind, SceneNodeView,
+    SceneTransformBuffer, SceneTransformEntry, Transform,
+};
 
 pub mod scene;
 
@@ -122,15 +125,31 @@ pub struct WorldState {
 impl Default for WorldState {
     fn default() -> Self {
         let mut scene = Scene::new();
-        let world_root = scene.spawn(Transform::identity(), "world", SceneNodeKind::Root);
-        let player_node = scene.spawn(Transform::identity(), "player", SceneNodeKind::Player);
+        let world_root =
+            scene.spawn(Transform::identity(), "world", SceneNodeKind::Root);
+        let player_node = scene.spawn_with_flags(
+            Transform::identity(),
+            "player",
+            SceneNodeKind::Player,
+            SceneNodeFlags::VISIBLE.union(SceneNodeFlags::DYNAMIC),
+        );
         scene.set_parent(player_node, Some(world_root)).unwrap();
 
         // Seed a placeholder ground/static node so renderers have a hook for world geometry.
-        let ground = scene.spawn(Transform::identity(), "ground", SceneNodeKind::Static);
+        let ground = scene.spawn_with_flags(
+            Transform::identity(),
+            "ground",
+            SceneNodeKind::Static,
+            SceneNodeFlags::VISIBLE.union(SceneNodeFlags::STATIC_GEOMETRY),
+        );
         scene.set_parent(ground, Some(world_root)).unwrap();
 
-        let camera_node = scene.spawn(Transform::identity(), "camera", SceneNodeKind::Camera);
+        let camera_node = scene.spawn_with_flags(
+            Transform::identity(),
+            "camera",
+            SceneNodeKind::Camera,
+            SceneNodeFlags::CAMERA,
+        );
         scene.set_parent(camera_node, Some(world_root)).unwrap();
 
         Self {
@@ -286,11 +305,23 @@ impl Game {
         self.state.scene.world_snapshot()
     }
 
+    pub fn transform_buffer(
+        &mut self,
+        any_flags: SceneNodeFlags,
+    ) -> Result<SceneTransformBuffer, SceneError> {
+        self.state.scene.transform_buffer(any_flags)
+    }
+
     pub fn add_static_node(&mut self, name: impl Into<String>, transform: Transform) -> NodeId {
         let id = self
             .state
             .scene
-            .spawn(transform, name, SceneNodeKind::Static);
+            .spawn_with_flags(
+                transform,
+                name,
+                SceneNodeKind::Static,
+                SceneNodeFlags::VISIBLE.union(SceneNodeFlags::STATIC_GEOMETRY),
+            );
         self.state
             .scene
             .set_parent(id, Some(self.state.world_root))
@@ -711,6 +742,7 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
         if let Ok(meta) = scene.node_meta(node_id) {
             h = mix_str(h, &meta.name);
             h = mix_scene_kind(h, meta.kind.clone());
+            h = mix(h, meta.flags.bits() as u64);
         }
     }
     for node in &state.static_nodes {
@@ -868,6 +900,51 @@ mod tests {
         assert!(ids.contains(&game.state.player_node));
         assert!(ids.contains(&game.state.camera_node));
         assert_eq!(snapshot.len(), game.state.scene.graph().len());
+    }
+
+    #[test]
+    fn default_nodes_have_expected_flags() {
+        let game = Game::default();
+        let scene = &game.state.scene;
+
+        let player_flags = scene.flags(game.state.player_node).unwrap();
+        assert!(player_flags.contains(SceneNodeFlags::VISIBLE));
+        assert!(player_flags.contains(SceneNodeFlags::DYNAMIC));
+
+        let ground_flags = scene.flags(game.state.static_nodes[0]).unwrap();
+        assert!(ground_flags.contains(SceneNodeFlags::VISIBLE));
+        assert!(ground_flags.contains(SceneNodeFlags::STATIC_GEOMETRY));
+
+        let camera_flags = scene.flags(game.state.camera_node).unwrap();
+        assert!(camera_flags.contains(SceneNodeFlags::CAMERA));
+    }
+
+    #[test]
+    fn transform_buffer_filters_by_flags() {
+        let mut game = Game::default();
+        let hidden = game.state.scene.spawn_with_flags(
+            Transform::identity(),
+            "hidden",
+            SceneNodeKind::Static,
+            SceneNodeFlags::NONE,
+        );
+        game.state
+            .scene
+            .set_parent(hidden, Some(game.state.world_root))
+            .unwrap();
+
+        let buffer = game
+            .transform_buffer(SceneNodeFlags::VISIBLE)
+            .expect("transform buffer");
+        let ids: Vec<NodeId> = buffer.entries.iter().map(|e| e.id).collect();
+
+        assert!(ids.contains(&game.state.player_node));
+        assert!(ids.contains(&game.state.static_nodes[0]));
+        assert!(!ids.contains(&hidden));
+        assert!(buffer
+            .entries
+            .iter()
+            .all(|entry| entry.flags.contains(SceneNodeFlags::VISIBLE)));
     }
 
     #[test]

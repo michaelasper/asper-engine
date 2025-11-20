@@ -15,6 +15,52 @@ impl NodeId {
     }
 }
 
+/// Bitflags describing how a scene node should be treated by systems (rendering, culling, etc).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct SceneNodeFlags(u32);
+
+impl SceneNodeFlags {
+    pub const NONE: Self = Self(0);
+    pub const VISIBLE: Self = Self(1 << 0);
+    pub const STATIC_GEOMETRY: Self = Self(1 << 1);
+    pub const DYNAMIC: Self = Self(1 << 2);
+    pub const CAMERA: Self = Self(1 << 3);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for SceneNodeFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for SceneNodeFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Transform with translation, rotation and scale.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Transform {
@@ -215,6 +261,7 @@ pub enum SceneNodeKind {
 pub struct SceneNodeMeta {
     pub name: String,
     pub kind: SceneNodeKind,
+    pub flags: SceneNodeFlags,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -224,6 +271,19 @@ pub struct SceneNodeView {
     pub meta: SceneNodeMeta,
     pub local: Transform,
     pub world: Mat4,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SceneTransformEntry {
+    pub id: NodeId,
+    pub world: Mat4,
+    pub kind: SceneNodeKind,
+    pub flags: SceneNodeFlags,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SceneTransformBuffer {
+    pub entries: Vec<SceneTransformEntry>,
 }
 
 /// Higher-level scene wrapper that tracks node metadata alongside the graph.
@@ -247,10 +307,21 @@ impl Scene {
         name: impl Into<String>,
         kind: SceneNodeKind,
     ) -> NodeId {
+        self.spawn_with_flags(transform, name, kind, SceneNodeFlags::NONE)
+    }
+
+    pub fn spawn_with_flags(
+        &mut self,
+        transform: Transform,
+        name: impl Into<String>,
+        kind: SceneNodeKind,
+        flags: SceneNodeFlags,
+    ) -> NodeId {
         let id = self.graph.spawn(transform);
         self.nodes.push(SceneNodeMeta {
             name: name.into(),
             kind,
+            flags,
         });
         id
     }
@@ -292,6 +363,25 @@ impl Scene {
         }
     }
 
+    pub fn set_flags(&mut self, node: NodeId, flags: SceneNodeFlags) -> Result<(), SceneError> {
+        let idx = node.index();
+        if idx < self.nodes.len() {
+            self.nodes[idx].flags = flags;
+            Ok(())
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
+    pub fn flags(&self, node: NodeId) -> Result<SceneNodeFlags, SceneError> {
+        let idx = node.index();
+        if idx < self.nodes.len() {
+            Ok(self.nodes[idx].flags)
+        } else {
+            Err(SceneError::InvalidNode)
+        }
+    }
+
     pub fn world_snapshot(&mut self) -> Result<Vec<SceneNodeView>, SceneError> {
         let mut result = Vec::with_capacity(self.graph.len());
         for idx in 0..self.graph.len() {
@@ -310,6 +400,25 @@ impl Scene {
             });
         }
         Ok(result)
+    }
+
+    pub fn transform_buffer(&mut self, any_flags: SceneNodeFlags) -> Result<SceneTransformBuffer, SceneError> {
+        let mut entries = Vec::new();
+        for idx in 0..self.graph.len() {
+            let id = NodeId::new(idx as u32);
+            let meta = self.node_meta(id)?.clone();
+            if !any_flags.is_empty() && !meta.flags.intersects(any_flags) {
+                continue;
+            }
+            let world = self.graph.world_transform(id)?;
+            entries.push(SceneTransformEntry {
+                id,
+                world,
+                kind: meta.kind,
+                flags: meta.flags,
+            });
+        }
+        Ok(SceneTransformBuffer { entries })
     }
 }
 

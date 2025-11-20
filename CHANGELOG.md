@@ -5,3 +5,4 @@
 - Wire world/player/camera nodes into simulation, exposing world transforms in `FrameOutcome`.
 - Add snapshot byte encode/decode and richer checksums that include scene data.
 - Seed default world/camera/static nodes and expose helpers to spawn static geometry.
+- Add scene node flags plus filtered transform buffers for renderers/consumers.
