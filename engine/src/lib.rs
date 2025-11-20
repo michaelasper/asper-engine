@@ -152,12 +152,14 @@ pub struct PlayerState {
     pub coyote_timer: Seconds,
     pub jump_buffer_timer: Seconds,
     pub id: PlayerId,
+    pub health: Scalar,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Projectile {
     pub id: ProjectileId,
     pub position: Vec3,
+    pub previous_position: Vec3,
     pub velocity: Vec3,
     pub lifetime: Seconds,
     pub active: bool,
@@ -173,6 +175,7 @@ impl Projectile {
         Self {
             id,
             position,
+            previous_position: position,
             velocity,
             lifetime: config.max_lifetime,
             active: true,
@@ -192,6 +195,7 @@ impl Default for PlayerState {
             coyote_timer: 0.0,
             jump_buffer_timer: 0.0,
             id: 1,
+            health: 100.0,
         }
     }
 }
@@ -688,7 +692,7 @@ impl Game {
 
     fn step_projectiles(&mut self, dt: Seconds, gravity: Vec3) -> Vec<ProjectileTelemetry> {
         let mut telemetry = Vec::with_capacity(self.state.projectiles.len());
-        let static_centers: Vec<(NodeId, Vec3)> = self
+        let static_colliders: Vec<(NodeId, Collider, Vec3)> = self
             .state
             .static_nodes
             .iter()
@@ -699,8 +703,15 @@ impl Game {
                     .world_transform(*node)
                     .expect("static node exists");
                 let pos = world.transform_point3(Vec3::ZERO);
-                (*node, pos)
+                let collider = self
+                    .state
+                    .scene
+                    .collider(*node)
+                    .expect("static node exists")
+                    .cloned();
+                (node, collider, pos)
             })
+            .filter_map(|(node, collider, pos)| collider.map(|c| (*node, c, pos)))
             .collect();
         let player_state = self.state.player.clone();
         let mut hits_local: Vec<ProjectileHit> = Vec::new();
@@ -709,69 +720,96 @@ impl Game {
             if !projectile.active {
                 continue;
             }
+            let start = projectile.position;
+            projectile.previous_position = start;
             let applied_gravity = gravity * self.config.projectile.gravity_scale;
             projectile.velocity += applied_gravity * dt;
-            projectile.position += projectile.velocity * dt;
+            let end = projectile.position + projectile.velocity * dt;
             projectile.lifetime -= dt;
 
-            if projectile.position.y <= 0.0 {
-                projectile.position.y = 0.0;
-                projectile.active = false;
-                hits_local.push(ProjectileHit {
-                    projectile_id: projectile.id,
-                    position: projectile.position,
-                    kind: ProjectileHitKind::Ground,
-                    tick: self.tick,
-                    damage: 0.0,
-                });
-            }
-            if projectile.lifetime <= 0.0 {
-                projectile.active = false;
+            let mut best_hit: Option<(Scalar, ProjectileHit, Option<DamageEvent>)> = None;
+
+            if let Some(t) = sweep_sphere_ground(start, end, self.config.projectile.radius, 0.0) {
+                let pos = start.lerp(end, t);
+                best_hit = Some((
+                    t,
+                    ProjectileHit {
+                        projectile_id: projectile.id,
+                        position: pos,
+                        kind: ProjectileHitKind::Ground,
+                        tick: self.tick,
+                        damage: 0.0,
+                    },
+                    None,
+                ));
             }
 
-            if projectile.active {
-                let radius_sum =
-                    self.config.collision.player_radius + self.config.projectile.radius;
-                let to_player = player_state.position - projectile.position;
-                if to_player.length_squared() <= radius_sum * radius_sum {
-                    projectile.active = false;
-                    hits_local.push(ProjectileHit {
+            if let Some(t) = sweep_sphere_sphere(
+                start,
+                end,
+                player_state.position,
+                self.config.collision.player_radius + self.config.projectile.radius,
+            ) {
+                let pos = start.lerp(end, t);
+                let hit = ProjectileHit {
+                    projectile_id: projectile.id,
+                    position: pos,
+                    kind: ProjectileHitKind::Player(player_state.id),
+                    tick: self.tick,
+                    damage: self.config.projectile.damage,
+                };
+                let dmg = DamageEvent {
+                    target: DamageTarget::Player(player_state.id),
+                    amount: self.config.projectile.damage,
+                    tick: self.tick,
+                };
+                best_hit = pick_earlier(best_hit, t, hit, Some(dmg));
+            }
+
+            for (node, collider, center) in &static_colliders {
+                let result = match collider {
+                    Collider::Sphere { radius } => sweep_sphere_sphere(
+                        start,
+                        end,
+                        *center,
+                        radius + self.config.projectile.radius,
+                    ),
+                    Collider::Aabb { half_extents } => sweep_sphere_aabb(
+                        start,
+                        end,
+                        *center,
+                        *half_extents + Vec3::splat(self.config.projectile.radius),
+                    ),
+                };
+                if let Some(t) = result {
+                    let pos = start.lerp(end, t);
+                    let hit = ProjectileHit {
                         projectile_id: projectile.id,
-                        position: projectile.position,
-                        kind: ProjectileHitKind::Player(player_state.id),
+                        position: pos,
+                        kind: ProjectileHitKind::Static(*node),
                         tick: self.tick,
                         damage: self.config.projectile.damage,
-                    });
-                    damage_local.push(DamageEvent {
-                        target: DamageTarget::Player(player_state.id),
+                    };
+                    let dmg = DamageEvent {
+                        target: DamageTarget::Static(*node),
                         amount: self.config.projectile.damage,
                         tick: self.tick,
-                    });
+                    };
+                    best_hit = pick_earlier(best_hit, t, hit, Some(dmg));
                 }
             }
 
-            if projectile.active {
-                let static_radius_sum =
-                    self.config.collision.static_hit_radius + self.config.projectile.radius;
-                let static_radius_sq = static_radius_sum * static_radius_sum;
-                for (node, center) in &static_centers {
-                    let delta = *center - projectile.position;
-                    if delta.length_squared() <= static_radius_sq {
-                        projectile.active = false;
-                        hits_local.push(ProjectileHit {
-                            projectile_id: projectile.id,
-                            position: projectile.position,
-                            kind: ProjectileHitKind::Static(*node),
-                            tick: self.tick,
-                            damage: self.config.projectile.damage,
-                        });
-                        damage_local.push(DamageEvent {
-                            target: DamageTarget::Static(*node),
-                            amount: self.config.projectile.damage,
-                            tick: self.tick,
-                        });
-                        break;
-                    }
+            if let Some((t_hit, hit, dmg)) = best_hit {
+                projectile.position = start.lerp(end, t_hit);
+                projectile.active = false;
+                hits_local.push(hit);
+                if let Some(d) = dmg {
+                    damage_local.push(d);
+                }
+            } else {
+                projectile.position = end;
+                if projectile.lifetime <= 0.0 {
+                    projectile.active = false;
                 }
             }
         }
@@ -787,19 +825,33 @@ impl Game {
             });
         }
 
-        let damage_events_count = self.damage_events.len();
+        let new_damage_count = damage_local.len();
         let hits_added_start = self.hits.len();
         self.hits.extend(hits_local.iter().cloned());
         self.damage_events.extend(damage_local.iter().cloned());
+        self.state.pending_damage = damage_local.clone();
         if let Some(callback) = &self.hit_callback {
             let hits_slice = &self.hits[hits_added_start..];
             let dmg_slice =
-                &self.damage_events[self.damage_events.len().saturating_sub(damage_events_count)..];
+                &self.damage_events[self.damage_events.len().saturating_sub(new_damage_count)..];
             for (hit, dmg) in hits_slice.iter().zip(dmg_slice.iter()) {
                 callback(hit, dmg);
             }
+        } else {
+            self.apply_damage_events(&damage_local);
         }
         telemetry
+    }
+
+    fn apply_damage_events(&mut self, events: &[DamageEvent]) {
+        for evt in events {
+            match evt.target {
+                DamageTarget::Player(id) if id == self.state.player.id => {
+                    self.state.player.health = (self.state.player.health - evt.amount).max(0.0);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn apply_look(player: &mut PlayerState, look_delta: Vec2) {
@@ -974,6 +1026,103 @@ fn mix_transform(seed: u64, transform: &Transform) -> u64 {
     mix_vec3(h, transform.scale)
 }
 
+fn sweep_sphere_ground(start: Vec3, end: Vec3, radius: Scalar, plane_y: Scalar) -> Option<Scalar> {
+    let start_offset = start.y - radius - plane_y;
+    let end_offset = end.y - radius - plane_y;
+    if start_offset <= 0.0 {
+        return Some(0.0);
+    }
+    if (start_offset > 0.0 && end_offset > 0.0) || (start_offset - end_offset).abs() < 1e-6 {
+        return None;
+    }
+    let t = start_offset / (start_offset - end_offset);
+    if t >= 0.0 && t <= 1.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn sweep_sphere_sphere(start: Vec3, end: Vec3, center: Vec3, radius_sum: Scalar) -> Option<Scalar> {
+    let d = end - start;
+    let m = start - center;
+    let a = d.length_squared();
+    if a < 1e-9 {
+        if m.length_squared() <= radius_sum * radius_sum {
+            return Some(0.0);
+        }
+        return None;
+    }
+    let b = m.dot(d);
+    let c = m.length_squared() - radius_sum * radius_sum;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    if b > 0.0 {
+        return None;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    if t >= 0.0 && t <= 1.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn sweep_sphere_aabb(start: Vec3, end: Vec3, center: Vec3, half_extents: Vec3) -> Option<Scalar> {
+    let dir = end - start;
+    let mut t_min: Scalar = 0.0;
+    let mut t_max: Scalar = 1.0;
+    let p0 = start - center;
+
+    for i in 0..3 {
+        let p0_component = p0[i];
+        let dir_component = dir[i];
+        let min = -half_extents[i];
+        let max = half_extents[i];
+
+        if dir_component.abs() < 1e-8 {
+            if p0_component < min || p0_component > max {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir_component;
+            let mut t1 = (min - p0_component) * inv;
+            let mut t2 = (max - p0_component) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+
+    if t_min >= 0.0 && t_min <= 1.0 {
+        Some(t_min)
+    } else {
+        None
+    }
+}
+
+fn pick_earlier(
+    current: Option<(Scalar, ProjectileHit, Option<DamageEvent>)>,
+    new_t: Scalar,
+    hit: ProjectileHit,
+    dmg: Option<DamageEvent>,
+) -> Option<(Scalar, ProjectileHit, Option<DamageEvent>)> {
+    match current {
+        Some((t_old, old_hit, old_dmg)) if t_old <= new_t => Some((t_old, old_hit, old_dmg)),
+        _ => Some((new_t, hit, dmg)),
+    }
+}
+
 fn mix_bool(seed: u64, val: bool) -> u64 {
     mix(seed, if val { 1 } else { 0 })
 }
@@ -1012,12 +1161,14 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
     h = mix_vec3(h, state.gravity);
     h = mix_vec3(h, player.position);
     h = mix_vec3(h, player.velocity);
+    h = mix_f32(h, player.health);
     h = mix_f32(h, player.yaw);
     h = mix_f32(h, player.pitch);
     h = mix_bool(h, player.on_ground);
     h = mix_stance(h, player.stance);
     h = mix_f32(h, player.coyote_timer);
     h = mix_f32(h, player.jump_buffer_timer);
+    h = mix_f32(h, player.health);
     let scene = &state.scene;
     let scene_len = scene.graph().len();
     h = mix(h, scene_len as u64);
@@ -1047,6 +1198,7 @@ fn checksum_world(state: &WorldState, tick: Tick) -> u64 {
     for proj in &state.projectiles {
         h = mix(h, proj.id as u64);
         h = mix_vec3(h, proj.position);
+        h = mix_vec3(h, proj.previous_position);
         h = mix_vec3(h, proj.velocity);
         h = mix_f32(h, proj.lifetime);
         h = mix_bool(h, proj.active);
@@ -1242,6 +1394,116 @@ mod tests {
             }
         }
         assert!(hit_static, "projectile should hit static node");
+    }
+
+    #[test]
+    fn projectile_sweep_hits_ground_with_large_dt() {
+        let mut config = Config::default();
+        config.fixed_dt = 0.5;
+        let mut game = Game::new(config);
+        let ground_node = game.state.static_nodes[0];
+        let id = game.spawn_projectile(Vec3::new(5.0, 5.0, 0.0), Vec3::new(0.0, -100.0, 0.0));
+        let mut hit = false;
+        for _ in 0..3 {
+            let frame = game.step(&InputFrame::default());
+            if frame.hits.iter().any(|h| {
+                h.projectile_id == id
+                    && (matches!(h.kind, ProjectileHitKind::Ground)
+                        || matches!(h.kind, ProjectileHitKind::Static(node) if node == ground_node))
+            }) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "sweep should catch ground hit even with large dt");
+    }
+
+    #[test]
+    fn projectile_sweep_hits_static_aabb() {
+        let mut config = Config::default();
+        config.projectile.speed = 400.0;
+        config.fixed_dt = 0.2;
+        config.projectile.gravity_scale = 0.0;
+        let mut game = Game::new(config);
+        game.state.player.position = Vec3::new(1000.0, 1000.0, 1000.0);
+        let static_node = game.add_static_node(
+            "wall",
+            Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
+        );
+        game.scene_mut()
+            .set_collider(
+                static_node,
+                Some(Collider::Aabb {
+                    half_extents: Vec3::new(1.0, 1.0, 1.0),
+                }),
+            )
+            .unwrap();
+
+        let id = game.spawn_projectile(Vec3::new(0.0, 0.5, -5.0), Vec3::new(0.0, 0.0, 1.0));
+        let mut hit = false;
+        for _ in 0..10 {
+            let frame = game.step(&InputFrame::default());
+            if frame.hits.iter().any(|h| {
+                h.projectile_id == id
+                    && matches!(h.kind, ProjectileHitKind::Static(node) if node == static_node)
+            }) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "sweep should detect AABB hit with fast projectile");
+    }
+
+    #[test]
+    fn damage_applies_to_player_without_callback() {
+        let mut game = Game::default();
+        let start_health = game.state.player.health;
+        let id = game.spawn_projectile(Vec3::new(0.0, 0.2, -0.5), Vec3::new(0.0, 0.0, 10.0));
+        for _ in 0..10 {
+            let frame = game.step(&InputFrame::default());
+            if frame
+                .hits
+                .iter()
+                .any(|h| matches!(h.kind, ProjectileHitKind::Player(_)) && h.projectile_id == id)
+            {
+                break;
+            }
+        }
+        assert!(
+            game.state.player.health < start_health,
+            "player health should reduce when hit"
+        );
+    }
+
+    #[test]
+    fn damage_not_auto_applied_when_callback_set() {
+        let mut game = Game::default();
+        let start_health = game.state.player.health;
+        let hits_seen = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let hits_seen_clone = hits_seen.clone();
+        game.set_hit_callback(move |_hit, _dmg| {
+            let mut guard = hits_seen_clone.lock().unwrap();
+            *guard += 1;
+        });
+
+        let id = game.spawn_projectile(Vec3::new(0.0, 0.2, -0.5), Vec3::new(0.0, 0.0, 10.0));
+        for _ in 0..10 {
+            let frame = game.step(&InputFrame::default());
+            if frame
+                .hits
+                .iter()
+                .any(|h| matches!(h.kind, ProjectileHitKind::Player(_)) && h.projectile_id == id)
+            {
+                break;
+            }
+        }
+
+        let count = *hits_seen.lock().unwrap();
+        assert!(count > 0, "callback should receive hit");
+        assert_eq!(
+            game.state.player.health, start_health,
+            "health should not change when callback handles damage"
+        );
     }
 
     #[test]

@@ -9,3 +9,4 @@
 - Implement simple projectile physics (spawn, gravity, lifetime, ground removal) with telemetry.
 - Add projectile collision/hit events against ground, player, and static nodes.
 - Add damage payloads, hit callbacks, and explicit static colliders (Sphere/AABB) for projectile collision.
+- Add swept projectile collision to reduce tunneling and apply damage to player health when no callback is installed.
