@@ -338,6 +338,21 @@ pub struct FrameOutcome {
     pub damage_events: Vec<DamageEvent>,
     pub renderables: SceneTransformBuffer,
     pub health: Scalar,
+    pub logs: Vec<LogEntry>,
+    pub profiler: ProfilerCounters,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LogEntry {
+    pub tick: Tick,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ProfilerCounters {
+    pub step_time_ms: f32,
+    pub projectiles_processed: usize,
+    pub hits_emitted: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -400,6 +415,8 @@ pub struct Game {
     damage_events: Vec<DamageEvent>,
     hit_callback: Option<Box<dyn Fn(&ProjectileHit, &DamageEvent) + Send + Sync>>,
     default_material: Material,
+    log_buffer: Vec<LogEntry>,
+    profiler: ProfilerCounters,
 }
 
 impl Default for Game {
@@ -424,6 +441,8 @@ impl Game {
             default_material: Material::Unlit {
                 color: Vec3::splat(0.8),
             },
+            log_buffer: Vec::new(),
+            profiler: ProfilerCounters::default(),
         }
     }
 
@@ -566,6 +585,17 @@ impl Game {
         checksum_world(&self.state, self.tick)
     }
 
+    pub fn log(&mut self, message: impl Into<String>) {
+        self.log_buffer.push(LogEntry {
+            tick: self.tick,
+            message: message.into(),
+        });
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.log_buffer.clear();
+    }
+
     pub fn step(&mut self, input: &InputFrame) -> FrameOutcome {
         let dt = self.config.fixed_dt;
         let movement = self.config.movement.clone();
@@ -644,10 +674,14 @@ impl Game {
             .unwrap_or_else(|_| SceneTransformBuffer {
                 entries: Vec::new(),
             });
+        self.profiler.projectiles_processed = projectile_outcomes.len();
+        self.profiler.hits_emitted = self.hits.len();
         self.tick += 1;
         let tick = self.tick;
         let hits = std::mem::take(&mut self.hits);
         let damage_events = std::mem::take(&mut self.damage_events);
+        let logs = std::mem::take(&mut self.log_buffer);
+        let profiler = self.profiler.clone();
 
         FrameOutcome {
             tick,
@@ -666,6 +700,8 @@ impl Game {
             damage_events,
             renderables,
             health: self.state.player.health,
+            logs,
+            profiler,
         }
     }
 
