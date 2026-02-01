@@ -8,7 +8,7 @@ use crate::scene::{
 };
 use crate::state::*;
 use crate::types::*;
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -157,8 +157,27 @@ pub struct CameraMatrices {
     pub forward: Vec3,
     pub view: Mat4,
     pub projection: Mat4,
-    pub view_projection: Mat4,
+    /// Raw (OpenGL-style) view-projection matrix: `projection * view`.
+    ///
+    /// Notes:
+    /// - `Mat4::perspective_rh` in `glam` produces an OpenGL-style clip space where NDC Z is in
+    ///   `[-1, 1]`.
+    /// - For WebGPU/D3D/Vulkan-style NDC Z in `[0, 1]`, use `view_projection_wgpu`.
+    pub view_projection_raw: Mat4,
+    /// WebGPU-ready view-projection matrix:
+    /// `OPENGL_TO_WGPU_MATRIX * projection * view`.
+    ///
+    /// This converts OpenGL-style clip space (NDC Z `[-1, 1]`) into WGPU-compatible clip space
+    /// (NDC Z `[0, 1]`).
+    pub view_projection_wgpu: Mat4,
 }
+
+const OPENGL_TO_WGPU_MATRIX: Mat4 = Mat4::from_cols(
+    Vec4::new(1.0, 0.0, 0.0, 0.0),
+    Vec4::new(0.0, 1.0, 0.0, 0.0),
+    Vec4::new(0.0, 0.0, 0.5, 0.0),
+    Vec4::new(0.0, 0.0, 0.5, 1.0),
+);
 
 pub struct Game {
     config: Config,
@@ -533,14 +552,16 @@ impl Game {
             self.config.camera.near,
             self.config.camera.far,
         );
-        let view_projection = projection * view;
+        let view_projection_raw = projection * view;
+        let view_projection_wgpu = OPENGL_TO_WGPU_MATRIX * projection * view;
 
         CameraMatrices {
             eye,
             forward,
             view,
             projection,
-            view_projection,
+            view_projection_raw,
+            view_projection_wgpu,
         }
     }
 
@@ -1402,6 +1423,14 @@ mod tests {
         assert!((cam_eye - mats.eye).length() < 1e-4);
         assert!((cam_forward - mats.forward.normalize()).length() < 1e-5);
         assert_eq!(outcome.camera_world_transform, camera_world);
+    }
+
+    #[test]
+    fn view_projection_wgpu_matches_fixup_times_raw() {
+        let game = Game::default();
+        let mats = game.camera_matrices(16.0 / 9.0);
+        let expected = OPENGL_TO_WGPU_MATRIX * mats.view_projection_raw;
+        assert_eq!(mats.view_projection_wgpu, expected);
     }
 
     #[test]
